@@ -29,7 +29,7 @@ local Core = {}
 -- Single source of the version: the settings tool reads VERSION, API and
 -- CONFIG_PATH as text from the head of this file (keep them near the top).
 Core.VERSION = "2.3.0"
-Core.API     = { 1, 2 }
+Core.API     = { 1, 3 }
 Core.CONFIG_PATH = "/SCRIPTS/LIPONY/config.lua"
 -- API is the interface version for scripts that load this core: { breaking, additive }.
 -- Adding an exported function or field bumps the second number; changing or
@@ -1400,6 +1400,55 @@ local function allModelInstances(ctx)
   return out
 end
 
+-- Days since 1970-01-01 of a "YYYY-MM-DD" date (the stored last-used day), nil
+-- for anything else.
+local function dayNumber(s)
+  local y, m, d = string.match(type(s) == "string" and s or "", "^(%d+)-(%d+)-(%d+)$")
+  if not y then return nil end
+  y, m, d = tonumber(y), tonumber(m), tonumber(d)
+  if m <= 2 then y = y - 1 end
+  local era = math.floor(y / 400)
+  local yoe = y - era * 400
+  local doy = math.floor((153 * ((m + 9) % 12) + 2) / 5) + d - 1
+  return era * 146097 + yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy - 719468
+end
+
+-- The active model's packs, longest rested first: never flown, then the oldest
+-- last flight, then fewer cycles. Each { profile, pos, packId, cycles, last, days }
+-- (last flight "YYYY-MM-DD" and days since, nil: never flown). Second result: the suggested
+-- packs as indexes, the first one, in parallel the first two of one profile;
+-- nil while there is no choice (a single pack, in parallel a single pair).
+local function packRotation(ctx)
+  local out = {}
+  local filename = modelFilename()
+  local modelCfg = filename and ctx.config and ctx.config.models and ctx.config.models[filename]
+  if not modelCfg or not modelCfg.batteryIds then return out end
+  local dt = getDateTime and getDateTime()
+  local today = dt and dt.year and dayNumber(string.format("%04d-%02d-%02d", dt.year, dt.mon, dt.day))
+  for _, id in ipairs(modelCfg.batteryIds) do
+    local profile = findProfileById(ctx, id)
+    for _, inst in ipairs(profile and profile.instances or {}) do
+      local last = dayNumber(inst.lastUsed)
+      out[#out + 1] = { profile = profile, pos = inst.label, packId = inst.id, cycles = inst.cycles or 0,
+                        last = last and inst.lastUsed, days = (last and today) and math.max(0, today - last) or nil }
+    end
+  end
+  table.sort(out, function(a, b)
+    local da, db = a.days or math.huge, b.days or math.huge
+    if da ~= db then return da > db end
+    if a.cycles ~= b.cycles then return a.cycles < b.cycles end
+    return tostring(a.packId) < tostring(b.packId)
+  end)
+  if not ctx.parallel then return out, (#out > 1) and { 1 } or nil end
+  if #out < 3 then return out end
+  for i = 1, #out - 1 do
+    for j = i + 1, #out do
+      if out[j].profile == out[i].profile then return out, { i, j } end
+    end
+  end
+  return out
+end
+
 -- The list shown in the selection popup: the plausible candidates when there are
 -- several, otherwise (0 candidates) every assigned instance.
 local function selectionList(ctx)
@@ -1629,10 +1678,13 @@ end
 -- Stick-gesture thresholds for the selection popup (getValue range -1024..+1024).
 local STICK_STEP        = 922  -- deflection (90 %) that counts as one cursor step
 local STICK_DEADZONE    = 200  -- re-arms the next step once back inside this
+local REPEAT_DELAY      = 50   -- held past STICK_STEP: first repeat after 0.5 s
+local REPEAT_EVERY      = 20   -- then one step every 0.2 s
 local CONFIRM_THRESHOLD = 922  -- aileron deflection (90 %, right) that means "confirm"
 local CONFIRM_HOLD      = 100  -- 1.0 s hold (hundredths of a second) before commit
 local CONFIRM_SHOW      = 10   -- the full bar stays this long (and one tick at least) before the commit
 Core.CONFIRM_HOLD = CONFIRM_HOLD
+Core.SETTLE_DELAY = SETTLE_DELAY   -- ticks from connect until the resting voltage is read
 local THROTTLE_LOW      = -922 -- throttle stick in its lowest 5 %
 
 -- Gestures only on the ground. With a known armed state (a disarmed FM text seen
@@ -1646,7 +1698,7 @@ end
 
 -- Stick-gesture control for the selection popup, polled every tick by the widget
 -- (works without fullscreen, unlike key events). Elevator moves the cursor one step per deflection
--- (re-armed in the dead-zone); aileron held full-right with elevator centred commits. Locked
+-- (re-armed in the dead-zone), held it repeats like a held key; aileron held full-right with elevator centred commits. Locked
 -- unless sticksFree.
 local function pollSelectionSticks(ctx)
   if not ctx.pendingSelection then return end
@@ -1657,7 +1709,7 @@ local function pollSelectionSticks(ctx)
   -- Locked in flight: drop a started hold, re-arm both sticks in the centre.
   if not sticksFree(ctx) then
     ctx.confirmSince, ctx.confirmFullAt = nil, nil
-    ctx.stickArmed, ctx.confirmArmed = false, false
+    ctx.stickArmed, ctx.confirmArmed, ctx.repeatAt = false, false, nil
     return
   end
 
@@ -1671,15 +1723,15 @@ local function pollSelectionSticks(ctx)
   -- Navigate (elevator).
   local ele = getValue("ele")
   if math.abs(ele) < STICK_DEADZONE then
-    ctx.stickArmed = true
-  elseif ctx.stickArmed then
-    if ele > STICK_STEP then
-      cursor = cursor - 1            -- stick up → cursor up
-      if cursor < 1 then cursor = 1 end
-      ctx.stickArmed = false
-    elseif ele < -STICK_STEP then
-      cursor = cursor + 1            -- stick down → cursor down
-      if cursor > n then cursor = n end
+    ctx.stickArmed, ctx.repeatAt = true, nil
+  elseif math.abs(ele) <= STICK_STEP then
+    ctx.repeatAt = nil               -- eased off: the next step needs the centre again
+  else
+    local now = getTime()
+    if ctx.stickArmed or (ctx.repeatAt and now >= ctx.repeatAt) then
+      cursor = cursor + (ele > 0 and -1 or 1)   -- stick up → cursor up
+      if cursor < 1 then cursor = 1 elseif cursor > n then cursor = n end
+      ctx.repeatAt = now + (ctx.stickArmed and REPEAT_DELAY or REPEAT_EVERY)
       ctx.stickArmed = false
     end
   end
@@ -1822,6 +1874,7 @@ Core.refreshTimeLeft      = refreshTimeLeft
 Core.cyclesFor            = cyclesFor
 Core.modelFilename        = modelFilename
 Core.activeModelName      = activeModelName
+Core.packRotation         = packRotation
 
 -- Per-tick pipeline: consumers call tick(); the steps stay exported for tests
 Core.tick                 = tick
