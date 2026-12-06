@@ -28,7 +28,7 @@
 local Core = {}
 -- Single source of the version: the settings tool reads VERSION, API and
 -- CONFIG_PATH as text from the head of this file (keep them near the top).
-Core.VERSION = "2.3.0"
+Core.VERSION = "2.3.1"
 Core.API     = { 1, 3 }
 Core.CONFIG_PATH = "/SCRIPTS/LIPONY/config.lua"
 -- API is the interface version for scripts that load this core: { breaking, additive }.
