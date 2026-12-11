@@ -28,7 +28,7 @@
 local Core = {}
 -- Single source of the version: the settings tool reads VERSION, API and
 -- CONFIG_PATH as text from the head of this file (keep them near the top).
-Core.VERSION = "2.3.1"
+Core.VERSION = "2.3.2"
 Core.API     = { 1, 3 }
 Core.CONFIG_PATH = "/SCRIPTS/LIPONY/config.lua"
 -- API is the interface version for scripts that load this core: { breaking, additive }.
@@ -1427,6 +1427,7 @@ local function packRotation(ctx)
   local today = dt and dt.year and dayNumber(string.format("%04d-%02d-%02d", dt.year, dt.mon, dt.day))
   for _, id in ipairs(modelCfg.batteryIds) do
     local profile = findProfileById(ctx, id)
+    if profile and profile.cells ~= modelCfg.cells then profile = nil end -- as the pack selection
     for _, inst in ipairs(profile and profile.instances or {}) do
       local last = dayNumber(inst.lastUsed)
       out[#out + 1] = { profile = profile, pos = inst.label, packId = inst.id, cycles = inst.cycles or 0,
