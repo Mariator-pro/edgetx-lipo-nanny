@@ -28,7 +28,7 @@
 local Core = {}
 -- Single source of the version: the settings tool reads VERSION, API and
 -- CONFIG_PATH as text from the head of this file (keep them near the top).
-Core.VERSION = "2.3.3"
+Core.VERSION = "2.3.4"
 Core.API     = { 1, 3 }
 Core.CONFIG_PATH = "/SCRIPTS/LIPONY/config.lua"
 -- API is the interface version for scripts that load this core: { breaking, additive }.
@@ -327,7 +327,8 @@ local function readFile(path)
 end
 
 -- Writes content to path, true on success. I/O is pcall-wrapped so a full/read-only
--- SD never raises. io.open "w" does NOT truncate on some EdgeTX/SD builds, so a
+-- SD never raises; io.write reports a full card by returning nil and an error, then the old
+-- content goes back. io.open "w" does NOT truncate on some EdgeTX/SD builds, so a
 -- shorter write would leave the old tail behind — pad with trailing newlines (valid
 -- after the table) up to the old length.
 local function writeFile(path, content)
@@ -337,9 +338,17 @@ local function writeFile(path, content)
   end
   local ok, f = pcall(io.open, path, "w")
   if not ok or not f then return false end
-  local wok = pcall(io.write, f, content)
+  local wok, res, err = pcall(io.write, f, content)
   pcall(io.close, f)
-  return wok == true
+  if wok and (res or not err) then return true end
+  if old then
+    ok, f = pcall(io.open, path, "w")
+    if ok and f then
+      pcall(io.write, f, old)
+      pcall(io.close, f)
+    end
+  end
+  return false
 end
 
 -- True unless fstat positively says the file is gone. fstat is absent on the
@@ -680,9 +689,8 @@ local function readTelemetry(ctx)
   local link = up and linkUp()
   ctx.linkUp = link
 
-  -- FC on USB (no battery): link live but voltage, current and capacity all zero.
-  -- All three never glitch to zero at once, so no debounce is needed.
-  ctx.noBatterySignal = link and v == 0 and i == 0 and q == 0
+  -- FC on USB (no battery): link live but voltage and current both zero.
+  ctx.noBatterySignal = link and v == 0 and i == 0
 
   -- Without the link EdgeTX reports some sensors as 0 (current): a short dropout
   -- keeps every value at its last state instead.
@@ -760,9 +768,21 @@ local function syncModelConfig(ctx)
   end
 end
 
--- Polls the config file once per CONFIG_POLL_INTERVAL. Updates ctx.config only
+-- Size and time of a file as text, nil when missing or unknown (no fstat).
+local function fileStamp(path)
+  if not fstat then return nil end
+  local ok, st = pcall(fstat, path)
+  local t = ok and type(st) == "table" and st.time
+  if type(t) ~= "table" then return nil end
+  return table.concat({ st.size, t.year, t.mon, t.day, t.hour, t.min, t.sec }, " ")
+end
+
+-- Checks the config file once per CONFIG_POLL_INTERVAL. Updates ctx.config only
 -- when the generation sentinel changes. Always re-syncs the per-
 -- model state in case the EdgeTX-side model selection changed.
+-- The file is only read when its stamp changed, and once more on the next check:
+-- FAT times have 2 s steps, a second save in the same step looks the same.
+-- Without a stamp or after a failed read it is read on every check.
 local function pollConfig(ctx)
   local now = getTime()
   if ctx.lastConfigPoll ~= 0 and (now - ctx.lastConfigPoll) < CONFIG_POLL_INTERVAL then
@@ -770,7 +790,13 @@ local function pollConfig(ctx)
   end
   ctx.lastConfigPoll = now
 
+  local stamp = fileStamp(CONFIG_PATH)
+  if stamp and ctx.configSettled and stamp == ctx.configStamp then
+    syncModelConfig(ctx)
+    return
+  end
   local config, err = loadConfig()
+  ctx.configSettled, ctx.configStamp = config ~= nil and stamp == ctx.configStamp, stamp
   if err then
     ctx.config = nil
     ctx.lastGeneration = nil
@@ -980,8 +1006,9 @@ local function finalizeFlight(ctx)
           ctx.pendingBumps[inst.id] = (ctx.pendingBumps[inst.id] or 0) + 1
           ctx.bookedCycle[inst.id]  = true
         end
-        -- Statistics: recorded for every used pack, independent of the cycle threshold.
-        addPendingStats(ctx.pendingStats, inst.id, math.max(0, perBattery - booked), date, ctx.minVCell)
+        -- Statistics: recorded for every used pack; the last-used date only with a cycle.
+        addPendingStats(ctx.pendingStats, inst.id, math.max(0, perBattery - booked),
+                        ctx.bookedCycle[inst.id] and date, ctx.minVCell)
       end
     end
   end
@@ -991,6 +1018,17 @@ end
 -- ---------------------------------------------------------------------------
 -- Flight state machine
 -- ---------------------------------------------------------------------------
+
+-- Closes the pack selection and drops a started confirm.
+local function closeSelection(ctx)
+  ctx.pendingSelection = nil
+  ctx.popupCursor      = nil
+  ctx.popupSlot        = 1
+  ctx.slot1Item        = nil
+  ctx.confirmArmed     = false
+  ctx.confirmSince     = nil
+  ctx.confirmFullAt    = nil
+end
 
 -- Drives the flight phase (flightPhase) and what each phase does. Must run
 -- after readTelemetry so that the link state reflects the latest sample.
@@ -1005,6 +1043,7 @@ local function updateStateMachine(ctx, ready)
   elseif event == "end" then
     captureFlightSummary(ctx)
     finalizeFlight(ctx)   -- cycle-counter evaluation + statistics save
+    closeSelection(ctx)   -- still open: a resumed flight opens it again
   elseif event == "lost" then
     -- Link gone before the flight page: no summary, a chosen pack is saved as
     -- before (without arming it draws far below a cycle). Clears the popup.
@@ -1233,12 +1272,31 @@ local function findCandidates(ctx)
   return out
 end
 
+-- Takes the chosen battery's values (thresholds, capacity, wear) from the current
+-- config, so a change saved in the settings tool applies to the running flight. The
+-- start charge stays; a battery or pack deleted meanwhile keeps its old values.
+local function refreshSelection(ctx)
+  local p = ctx.selectedProfile and findProfileById(ctx, ctx.selectedProfile.id)
+  if not p then return end
+  ctx.selectedProfile = p
+  for _, inst in ipairs(ctx.selectedInstances or {}) do
+    for _, cur in ipairs(p.instances or {}) do
+      if cur.id == inst.id then inst.wear = cur.wear or 0 end
+    end
+  end
+  if ctx.startSoc then
+    ctx.startOffsetMah = (100 - ctx.startSoc) / 100 * (effectiveCapacityMah(ctx) or 0)
+  end
+end
+
 -- Commits a battery selection: records the profile + instance numbers and
 -- derives the start SoC from the resting voltage and the start mAh offset.
 -- Shared by auto-select and the selection popup.
 local function applySelection(ctx, profile, instances)
   ctx.selectedProfile   = profile
   ctx.selectedInstances = instances
+  refreshSelection(ctx)   -- the list may be older than the config
+  profile = ctx.selectedProfile
 
   local soc  = 100
   local chem = CHEMISTRIES[profile.chemistry]
@@ -1246,8 +1304,7 @@ local function applySelection(ctx, profile, instances)
     local fromV = socFromVoltage(chem, ctx.restVoltage, ctx.cells)
     if fromV then soc = fromV end
   end
-  -- startSoc is a write-only intermediate: production code consumes only the derived
-  -- startOffsetMah below. It is kept solely as an observable the SoC-lookup tests assert on.
+  -- Kept for refreshSelection, which works out startOffsetMah again.
   ctx.startSoc       = soc
   -- Offset spans the whole (effective) pack capacity, so it covers both packs in
   -- parallel and shrinks with wear — consistent with effectiveCapacityMah.
@@ -1496,10 +1553,7 @@ local function commitSlot(ctx, pick)
     instances = { { pos = pick.pos, id = pick.packId, wear = pick.wear } }
   end
   applySelection(ctx, pick.profile, instances)
-  ctx.pendingSelection = nil
-  ctx.popupCursor      = nil
-  ctx.popupSlot        = 1
-  ctx.slot1Item        = nil
+  closeSelection(ctx)
 end
 
 -- Per-slot auto-select: if the active slot has exactly one candidate, take it
@@ -1653,12 +1707,13 @@ end
 -- so the caller knows when to poll its own selection input.
 local function runTick(ctx)
   ctx.restLevelNow = nil    -- set again by evaluateWarnings, never left from an earlier tick
-  local saving = ctx.saveJob ~= nil
+  local saving, before = ctx.saveJob ~= nil, ctx.config
   stepSave(ctx)             -- first: a config error or missing sensor must not stall it
   -- The save re-reads the file itself and sets ctx.config; polling during it (or
   -- in its write tick) only costs instructions.
   if not saving then pollConfig(ctx) end
   if ctx.configError then return false end
+  if ctx.config ~= before then refreshSelection(ctx) end
   checkSensors(ctx)
   if not ctx.hasRxBt or not ctx.hasCapa then return false end  -- required sensors absent
   readTelemetry(ctx)

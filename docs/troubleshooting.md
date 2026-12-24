@@ -1,74 +1,78 @@
 # Troubleshooting
 
-The widget tile is the first place to look: it names the problem. Below are all
-the states it can show, plus a few issues outside the tile.
+The widget names most problems itself. Find the message below, or the symptom further down.
 
----
+## Messages on the widget
 
-## Status / waiting tiles
-
-These are normal, not errors; the widget is waiting for something:
-
-| Tile shows | Meaning |
+| Message | Meaning and fix |
 |---|---|
-| `No Battery connected…` | No link / no battery yet. Power the model and check the ELRS connection. |
-| `Calculating…` | Link is up; the widget is settling on the resting voltage to estimate start SoC. Wait a moment before launch. |
-| `USB connected` | The radio is on USB power, so there's no real flight battery to monitor. |
+| `No Battery connected` | Not an error: no link to the model. If the model is powered, check the receiver and its telemetry. |
+| `Calculating` | Not an error: the voltage settles for 3 s after connecting. |
+| `USB connected` | The flight controller runs from USB without a battery. If a battery **is** plugged in, the flight controller sends 0 V: check its battery monitor. |
+| `Configuration error` / `Please check Tool Flight Bag` | The setup is incomplete, see the next table. |
+| `No battery selected` / `No battery warnings` | You armed without choosing a pack. Disarm and choose one. |
+| `Core missing` / `Reinstall Lipo Nanny` | `/SCRIPTS/LIPONY/core.lua` is missing. Copy the folders to the SD card again and restart the radio. |
+| `Widget error` / `Restart radio` | An internal fault stopped the widget. Restart the radio. If it comes back, please [open an issue](../../../issues). |
+| small `Widget error` in the corner | Only the drawing failed, the warnings keep running. Please [open an issue](../../../issues). |
 
----
+## Messages in Flight Bag
 
-## Error tiles
+Open **SYS → Tools → Apps → Flight Bag** and tap the Lipo Nanny icon. The popup says what is wrong:
 
-| Tile shows | Meaning / fix |
+| Message | Fix |
 |---|---|
-| `Core missing` / `Reinstall Lipo Nanny` | `/SCRIPTS/LIPONY/core.lua` wasn't copied to the SD card. It holds the shared logic. Copy it to `/SCRIPTS/LIPONY/` and restart. (Without it, Flight Bag doesn't list Lipo Nanny either.) |
-| `Configuration error` / `Please check Tool Flight Bag` | Something in the setup keeps the widget from working. Open **Tools → Apps → Flight Bag** and tap the Lipo Nanny icon (it carries a warning sign): the popup lists what is wrong. |
-| `Widget error` | An internal fault. Restart the radio. If it persists, please [open an issue](../../issues). |
+| `No settings file yet` | Press **Create**. |
+| `Settings file damaged` | Put back a backup of `/SCRIPTS/LIPONY/config.lua`, or press **Recreate** to start over. That erases all batteries and statistics. |
+| `Model not set up` | Add the active model under **Models**. |
+| `No batteries assigned to this model` | Assign at least one battery on the model's battery page. |
+| `No assigned battery has N cells` | Correct the model's **Cells**, or assign a battery with that cell count. |
+| `Missing sensors: …` / `Check sensors config` | Power the model and run **Discover new sensors** on its telemetry page. If the names differ, choose the right ones under **Models → Sensors**. |
 
-The Flight Bag popup names the problem:
+## Sound and vibration
 
-| Popup shows | Fix |
-|---|---|
-| `No settings file yet` | Create the configuration in the popup. |
-| `Settings file damaged` | `config.lua` is corrupt or has the wrong schema version. Reset it in the popup, or fix/delete it on the PC. |
-| `Model not set up` | The active model has no entry. Add it under **Models** (use **[+] Add current model**). |
-| `No batteries assigned to this model` | Open the model → **Batteries** and tick at least one matching profile. |
-| `No assigned battery has N cells` | No assigned profile matches the model's cell count. Fix the model's **Cells** value, or assign a profile with that cell count. |
-| `Missing sensors: RxBt, Capa` / `Check sensors config` | A required sensor (voltage or consumed mAh, `RxBt` / `Capa` by default) isn't present. Run **Discover new** on the model's telemetry page, or check the names under **Models → Sensors**. |
+**No announcement**
 
----
+- On the **Alerts** page, **Sounds** and the sound of the warning must not be `Off`. **Play** tests a sound.
+- The widget must be on one of the model's screens.
+- Check that the `.wav` files are in `/SOUNDS/en/SCRIPTS/LIPONY/`, and the volume of the radio.
 
-## Other issues
+**Every announcement plays twice**
 
-**No voice warning?**
-- Check on the Flight Bag **Alerts** page that neither **Sounds** nor the warning's
-  own sound is set to **Off**.
-- Check that the selected sound file exists in `/SOUNDS/en/SCRIPTS/LIPONY/`
-  (the defaults are `warn.wav` / `crit.wav` / `charge.wav` / `nopack.wav`).
-- Use the **Play** button next to each warning on the Flight Bag **Alerts** page to confirm playback.
-- Make sure the radio volume is up.
+The widget is on two screens, or Flight Wingman runs on the same model. Keep one of them. Flights are also counted twice otherwise.
 
-**No haptic buzz?**
-- Enable **Alerts → Vibration** in Flight Bag (it's **Off** by default).
-- Radios without a vibration motor can't buzz; the setting is simply ignored there.
+**No vibration**
 
-**Widget can't be added / doesn't appear?**
-- Confirm `/WIDGETS/LIPONY/main.lua` is on the SD card and the radio was
-  restarted (or Lua reloaded) afterwards.
-- The widget needs a **color-display** radio on **EdgeTX 2.11+** (the Theme
-  option uses a feature added in 2.11).
-- In the widget picker it's listed as **Lipo Nanny**.
+It is off by default, switch on **Vibration** on the **Alerts** page. The radio needs a vibration motor.
 
-**Each announcement plays twice?**
-You have the widget on two telemetry screens, i.e. two instances. That's
-expected; remove one instance if you only want a single announcement.
+## Wrong values
 
-**Remaining % looks off right after connect?**
-Let the `Calculating…` phase finish before launch so the resting-voltage SoC
-estimate is taken cleanly. A noisy/loaded voltage at plug-in skews the start
-point.
+**The percentage is too low right after plugging in**
 
----
+The voltage was measured under load. Keep the throttle down until `Calculating` is gone. Also check that you chose the right pack and that its chemistry is correct.
 
-If your problem isn't here, please [open an issue](../../issues) with the radio
-model, EdgeTX version, and what the tile shows.
+**The percentage never drops**
+
+The flight controller has no working current sensor and reports 0 mAh. Set it up there, Lipo Nanny cannot warn without it.
+
+**The percentage does not match the charger**
+
+Calibrate the current sensor in the flight controller. For an old pack, set its **Wear**.
+
+**`BATTERY LOW` at 0 % right after plugging in with FrSky**
+
+The voltage sensor is still `RxBt`, which is the receiver's own supply with FrSky. See [Compatibility](compatibility.md#frsky-access-only).
+
+**`TIME LEFT` stays at `--:--`**
+
+The model reports no current, or always 0 A.
+
+**A flight ends in the air**
+
+Without the flight mode sensor `FM`, every link loss of more than 1.5 s counts as unplugged. Run **Discover new sensors** while the model is on. Ghost and FrSky do not send it.
+
+## The widget is not in the list
+
+- `/WIDGETS/LIPONY/main.lua` must be on the card, and the radio restarted.
+- It needs a color display and EdgeTX 2.11 or newer.
+
+Still stuck? Please [open an issue](../../../issues) with your radio, the EdgeTX version and what the widget shows.
